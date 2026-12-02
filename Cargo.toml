@@ -1,0 +1,16 @@
+[package]
+name = "shake-bottle"
+version = "0.1.0"
+edition = "2024"
+description = "페트병 속 물을 흔들어 보는 실시간 3D 유체 시뮬레이션 (MLS-MPM + wgpu)"
+license = "MIT"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+env_logger = "0.11.12"
+glam = "0.34.3"
+log = "0.4.35"
+png = "0.18.1"
+pollster = "1.0.3"
+wgpu = "30.0.2"
+winit = "0.30.13"
