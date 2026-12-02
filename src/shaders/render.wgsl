@@ -312,7 +312,8 @@ fn composite_fs(in: FsOut) -> CompOut {
     let refl = env(reflect(-v, n));
 
     // 굴절: 법선과 두께만큼 배경을 비틀어 가져온다
-    let off = nv.xy * vec2<f32>(1.0, -1.0) * cam.fluid.z * min(thick, 0.08) * cam.screen.y;
+    // 얇은 물막/물방울도 렌즈처럼 배경을 비틀도록 최소값을 둔다
+    let off = nv.xy * vec2<f32>(1.0, -1.0) * cam.fluid.z * (0.012 + min(thick, 0.08)) * cam.screen.y;
     let rq = clamp(pix + vec2<i32>(off), vec2<i32>(0), dims - 1);
     let behind = textureLoad(t2, rq, 0).rgb;
 

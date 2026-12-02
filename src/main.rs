@@ -16,10 +16,13 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use bottle::{sim_shape, GX, GY, GZ};
-use gfx::{CamU, Gfx, SimU, DX, REST_DENSITY, SIM_DT, SIM_GRAVITY, STIFFNESS};
+use gfx::{
+    CamU, Gfx, SimU, ADHESION, COHESION, DX, REST_DENSITY, SIM_DT, SIM_GRAVITY, STIFFNESS,
+    WALL_FRICTION, WALL_STICK,
+};
 
 const TITLE: &str = "페트병 흔들기";
-const HELP: &str = "좌드래그: 흔들기 | 우드래그: 기울이기 | 가운데드래그: 시점 | 휠: 줌 | Space: 자동 흔들기 | R: 병 원위치 | Backspace: 물 다시 | [ ]: 물 양 | F: 거품 | P: 일시정지";
+const HELP: &str = "좌드래그: 흔들기 | 우드래그: 기울이기 | 가운데드래그: 시점 | 휠: 줌 | Space: 자동 흔들기 | S: 소용돌이 | Q/E: 병 돌리기 | R: 병 원위치 | Backspace: 물 다시 | [ ]: 물 양 | F: 거품 | P: 일시정지";
 
 /// 손에 들린 병의 움직임(스프링으로 부드럽게 따라감)과 그로부터 나오는 가속도.
 struct Bottle {
@@ -108,6 +111,13 @@ struct App {
     foam: bool,
     paused: bool,
     auto_shake: bool,
+    /// 병을 작은 원 궤도로 돌려 소용돌이 만들기
+    swirl: bool,
+    swirl_t: f32,
+    swirl_amp: f32,
+    /// Q/E를 누르고 있는 동안 병을 자기 축으로 회전
+    spin_q: bool,
+    spin_e: bool,
     shake_t: f32,
     start: Instant,
     last: Instant,
@@ -126,7 +136,9 @@ impl App {
         let Some(dir) = self.demo.clone() else { return };
         let t = (Instant::now() - self.start).as_secs_f32();
         // (시각, 동작) — 아직 실행하지 않은 첫 단계만 본다
-        const STAGES: [f32; 9] = [2.5, 2.7, 4.6, 4.8, 5.4, 5.8, 6.2, 8.0, 8.3];
+        const STAGES: [f32; 18] = [
+            2.5, 2.7, 4.6, 4.8, 5.4, 5.8, 6.2, 8.0, 8.3, 10.0, 10.2, 14.5, 15.0, 16.5, 20.5, 20.7, 21.7, 22.0,
+        ];
         let Some(&at) = STAGES.get(self.demo_stage) else { return };
         if t < at {
             return;
@@ -144,6 +156,15 @@ impl App {
             5 => self.capture_next = shot("4_after"),
             6 => self.bottle.target_rot = Quat::from_rotation_z(-1.1),
             7 => self.capture_next = shot("5_tilt"),
+            8 => self.bottle.target_rot = Quat::IDENTITY,
+            9 => self.capture_next = shot("6_film"),
+            10 => self.swirl = true,
+            11 => self.capture_next = shot("7_swirl"),
+            12 => self.swirl = false,
+            13 => self.spin_e = true,
+            14 => self.capture_next = shot("8_spin"),
+            15 => self.spin_e = false,
+            16 => self.capture_next = shot("9_vortex"),
             _ => el.exit(),
         }
         self.demo_stage += 1;
@@ -160,6 +181,11 @@ impl App {
             foam: true,
             paused: false,
             auto_shake: false,
+            swirl: false,
+            swirl_t: 0.0,
+            swirl_amp: 0.0,
+            spin_q: false,
+            spin_e: false,
             shake_t: 0.0,
             start: now,
             last: now,
@@ -220,6 +246,22 @@ impl App {
                 0.0,
             );
         }
+        // 소용돌이: 반지름을 서서히 키우고 줄여 갑자기 튀지 않게
+        let amp_target = if self.swirl { 0.035 } else { 0.0 };
+        let prev_amp = self.swirl_amp;
+        self.swirl_amp += (amp_target - self.swirl_amp) * (1.0 - (-dt * 3.0).exp());
+        if self.swirl || prev_amp > 1e-4 {
+            self.swirl_t += dt;
+            let a = std::f32::consts::TAU * 2.2 * self.swirl_t;
+            self.bottle.target_pos = Vec3::new(a.cos(), 0.0, a.sin()) * self.swirl_amp;
+        }
+        // 자기 축 회전
+        let spin = (self.spin_e as i32 - self.spin_q as i32) as f32;
+        if spin != 0.0 {
+            let axis = self.bottle.target_rot * Vec3::Y;
+            self.bottle.target_rot =
+                (Quat::from_axis_angle(axis, spin * 18.0 * dt) * self.bottle.target_rot).normalize();
+        }
         self.bottle.update(dt);
 
         // 시뮬레이션 시간 단위: 격자 1칸, g_sim=0.3이 실제 9.81m/s²가 되도록
@@ -243,10 +285,11 @@ impl App {
             gravity: [g_local.x, g_local.y, g_local.z, SIM_DT],
             accel: [a_local.x, a_local.y, a_local.z, STIFFNESS],
             omega: [w_local.x, w_local.y, w_local.z, REST_DENSITY],
-            alpha: [al_local.x, al_local.y, al_local.z, 0.04],
+            alpha: [al_local.x, al_local.y, al_local.z, 0.02],
             center: [center.x, center.y, center.z, if self.foam { 1.0 } else { 0.0 }],
             shape0: [shape.y_bot, shape.y_top, shape.rb, shape.rn],
             shape1: [shape.sh0, shape.sh1, shape.rc, 0.0],
+            wall: [ADHESION, WALL_FRICTION, COHESION, WALL_STICK],
         };
 
         let (view, proj) = self.view_proj();
@@ -355,6 +398,7 @@ impl ApplicationHandler for App {
                         self.input.left = down;
                         if down {
                             self.auto_shake = false;
+                            self.swirl = false;
                             let fwd = (self.cam.target - self.cam.eye()).normalize();
                             self.input.grab_depth = (self.bottle.pos - self.cam.eye()).dot(fwd);
                             self.input.grab_offset = self.grab_point() - self.bottle.target_pos;
@@ -373,6 +417,15 @@ impl ApplicationHandler for App {
                 self.cam.dist = (self.cam.dist * (1.0 - d * 0.08)).clamp(0.25, 1.6);
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                // 누르고 있는 동안 동작하는 키
+                if let PhysicalKey::Code(k) = event.physical_key {
+                    let held = event.state == ElementState::Pressed;
+                    match k {
+                        KeyCode::KeyQ => self.spin_q = held,
+                        KeyCode::KeyE => self.spin_e = held,
+                        _ => {}
+                    }
+                }
                 if event.state != ElementState::Pressed || event.repeat {
                     return;
                 }
@@ -381,12 +434,18 @@ impl ApplicationHandler for App {
                         KeyCode::Escape => el.exit(),
                         KeyCode::Space => {
                             self.auto_shake = !self.auto_shake;
+                            self.swirl = false;
                             if !self.auto_shake {
                                 self.bottle.target_pos = Vec3::ZERO;
                             }
                         }
+                        KeyCode::KeyS => {
+                            self.swirl = !self.swirl;
+                            self.auto_shake = false;
+                        }
                         KeyCode::KeyR => {
                             self.auto_shake = false;
+                            self.swirl = false;
                             self.bottle.target_pos = Vec3::ZERO;
                             self.bottle.target_rot = Quat::IDENTITY;
                         }

@@ -11,6 +11,7 @@ struct Params {
     center: vec4<f32>,
     shape0: vec4<f32>,
     shape1: vec4<f32>,
+    wall: vec4<f32>,
 };
 
 struct Particle {

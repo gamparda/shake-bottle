@@ -14,6 +14,11 @@ pub const SPACING: f32 = 0.63; // 입자 간격(칸) → 칸당 약 4개
 pub const REST_DENSITY: f32 = 4.0;
 pub const SIM_DT: f32 = 0.07;
 pub const STIFFNESS: f32 = 40.0;
+/// 벽 부착력, 운동/정지 마찰 감속(격자 가속도; 중력=0.3), 응집력(허용 음압)
+pub const ADHESION: f32 = 0.35;
+pub const WALL_FRICTION: f32 = 0.07;
+pub const WALL_STICK: f32 = 0.32;
+pub const COHESION: f32 = 1.0;
 pub const SIM_GRAVITY: f32 = 0.3;
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -48,6 +53,7 @@ pub struct SimU {
     pub center: [f32; 4],
     pub shape0: [f32; 4],
     pub shape1: [f32; 4],
+    pub wall: [f32; 4],
 }
 
 struct Targets {

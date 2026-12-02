@@ -10,6 +10,7 @@ struct Params {
     center: vec4<f32>,    // 병 중심(격자 좌표) xyz, 거품 on/off
     shape0: vec4<f32>,    // y_bot, y_top, 몸통 반지름, 목 반지름
     shape1: vec4<f32>,    // 어깨 시작, 어깨 끝, 바닥 모서리 반지름, -
+    wall: vec4<f32>,      // 벽 부착력, 운동 마찰 감속, 응집력(허용 음압), 정지 마찰 감속
 };
 
 struct Particle {
@@ -109,7 +110,7 @@ fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
     let volume = 1.0 / density;
     let r = density / rest;
     let r2 = r * r;
-    let pressure = clamp(P.accel.w * (r2 * r2 * r - 1.0), -0.5, 400.0);
+    let pressure = clamp(P.accel.w * (r2 * r2 * r - 1.0), -P.wall.z, 400.0);
     let strain = p.C + transpose(p.C);
     let stress = mat3x3<f32>(
         vec3<f32>(-pressure, 0.0, 0.0),
@@ -169,11 +170,29 @@ fn update_grid(@builtin(global_invocation_id) id: vec3<u32>) {
     v += a * dt;
 
     let d = bottle_sdf(r);
-    if (d > -2.0) {
+    if (d > -3.0) {
         let nrm = bottle_normal(r);
-        let vn = dot(v, nrm);
-        if (vn > 0.0) {
-            v -= vn * nrm;
+        // 벽 근처일수록 1: 얇은 경계층에만 작용
+        let near = smoothstep(-2.5, -1.0, d);
+        // 부착력: 물을 벽 쪽으로 살짝 당겨, 흔든 뒤 벽에 물막과 물방울이 남게 한다
+        v += nrm * (P.wall.x * near * dt);
+        // 벽 마찰(쿨롱식): 미끄러지는 속도에서 일정량을 빼서, 느린 물막은 벽에 머물고
+        // 빠른 흐름(회전, 출렁임)은 오래 유지되게 한다
+        let vn0 = dot(v, nrm);
+        let vt = v - vn0 * nrm;
+        let st = length(vt);
+        if (st > 1e-6) {
+            // 느리면(약 10cm/s 이하) 정지 마찰처럼 강하게, 빠르면 운동 마찰만 약하게
+            let mu = P.wall.y + P.wall.w * (1.0 - smoothstep(0.2, 0.6, st));
+            let drop = min(st, mu * near * dt);
+            v -= vt * (drop / st);
+        }
+        // 벽을 뚫고 나가는 속도 제거
+        if (d > -2.0) {
+            let vn = dot(v, nrm);
+            if (vn > 0.0) {
+                v -= vn * nrm;
+            }
         }
     }
     if (c.x < 2 && v.x < 0.0) { v.x = 0.0; }
