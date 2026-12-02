@@ -19,7 +19,7 @@ struct Particle {
     foam: f32,
     vel: vec3<f32>,
     density: f32,
-    C: mat3x3<f32>,
+    C: array<vec4<f32>, 3>, // w 성분(표면 법선)까지 그대로 옮기도록 vec4로 둔다
 };
 
 @group(0) @binding(0) var<uniform> P: Params;

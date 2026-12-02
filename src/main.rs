@@ -2,6 +2,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod bottle;
 mod gfx;
 
@@ -17,12 +18,17 @@ use winit::window::{Window, WindowId};
 
 use bottle::{sim_shape, GX, GY, GZ};
 use gfx::{
-    CamU, Gfx, SimU, ADHESION, COHESION, DX, REST_DENSITY, SIM_DT, SIM_GRAVITY, STIFFNESS,
-    WALL_FRICTION, WALL_STICK,
+    CamU, FrameOpts, FrameTag, Gfx, GpuStats, SimU, ADHESION, COHESION, DX, PRESETS, REST_DENSITY,
+    SIM_DT, SIM_GRAVITY, STIFFNESS, SURFACE_TENSION, WALL_FRICTION, WALL_STICK,
 };
 
 const TITLE: &str = "페트병 흔들기";
-const HELP: &str = "좌드래그: 흔들기 | 우드래그: 기울이기 | 가운데드래그: 시점 | 휠: 줌 | Space: 자동 흔들기 | S: 소용돌이 | Q/E: 병 돌리기 | R: 병 원위치 | Backspace: 물 다시 | [ ]: 물 양 | F: 거품 | P: 일시정지";
+const HELP: &str = "좌드래그: 흔들기 | 우드래그: 기울이기 | 가운데드래그: 시점 | 휠: 줌 | Space: 자동 흔들기 | S: 소용돌이 | Q/E: 병 돌리기 | R: 병 원위치 | Backspace: 물 다시 | [ ]: 물 양 | 1/2/3: 품질 | F: 거품 | H: 손맛 | M: 소리 | P: 일시정지";
+
+/// 물 입자 하나의 실제 질량(kg): 물 1000 kg/m³, 한 칸(DX³)에 REST_DENSITY개
+const PARTICLE_MASS: f32 = 1000.0 * DX * DX * DX / REST_DENSITY;
+/// 손과 빈 병이 함께 움직이는 질량(kg). 물이 이보다 무거울수록 손맛이 커진다.
+const HAND_MASS: f32 = 0.35;
 
 /// 손에 들린 병의 움직임(스프링으로 부드럽게 따라감)과 그로부터 나오는 가속도.
 struct Bottle {
@@ -34,6 +40,8 @@ struct Bottle {
     rot: Quat,
     omega: Vec3,
     alpha: Vec3,
+    /// 물이 병을 미는 가속도(손맛), m/s²
+    feedback: Vec3,
 }
 
 impl Bottle {
@@ -47,6 +55,7 @@ impl Bottle {
             rot: Quat::IDENTITY,
             omega: Vec3::ZERO,
             alpha: Vec3::ZERO,
+            feedback: Vec3::ZERO,
         }
     }
 
@@ -54,7 +63,7 @@ impl Bottle {
         // 임계 감쇠 스프링
         let w0 = 28.0;
         let mut a = (self.target_pos - self.pos) * (w0 * w0) - self.vel * (2.0 * w0);
-        a = a.clamp_length_max(80.0);
+        a = a.clamp_length_max(80.0) + self.feedback;
         self.vel += a * dt;
         self.pos += self.vel * dt;
         self.accel = a;
@@ -128,6 +137,14 @@ struct App {
     /// SHAKE_DEMO=<폴더>: 자동으로 흔들며 몇 장 캡처하고 종료(개발/README용)
     demo: Option<std::path::PathBuf>,
     demo_stage: usize,
+    audio: Option<audio::Audio>,
+    quality: usize,
+    hand_feel: bool,
+    /// 철썩 소리 기준선(가만히 있을 때의 벽 충돌량을 천천히 따라간다)
+    impact_base: f32,
+    gpu_ms: Option<[f32; 4]>,
+    profile: bool,
+    stats_log: bool,
 }
 
 impl App {
@@ -195,6 +212,17 @@ impl App {
             capture_next: None,
             demo: std::env::var_os("SHAKE_DEMO").map(std::path::PathBuf::from),
             demo_stage: 0,
+            audio: None,
+            quality: std::env::var("SHAKE_QUALITY")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|q| q.clamp(1, 3) - 1)
+                .unwrap_or(2),
+            hand_feel: true,
+            impact_base: 0.0,
+            gpu_ms: None,
+            profile: std::env::var_os("SHAKE_PROFILE").is_some(),
+            stats_log: std::env::var_os("SHAKE_STATS").is_some(),
         }
     }
 
@@ -279,6 +307,7 @@ impl App {
         let al_local = inv_rot * self.bottle.alpha * tau * tau;
         let center = gfx::grid_center();
         let shape = sim_shape();
+        let quality = PRESETS[self.quality];
         let gfx = self.gfx.as_ref().unwrap();
         let sim = SimU {
             dims: [GX as i32, GY as i32, GZ as i32, gfx.num_particles as i32],
@@ -290,6 +319,18 @@ impl App {
             shape0: [shape.y_bot, shape.y_top, shape.rb, shape.rn],
             shape1: [shape.sh0, shape.sh1, shape.rc, 0.0],
             wall: [ADHESION, WALL_FRICTION, COHESION, WALL_STICK],
+            extra: [
+                SURFACE_TENSION,
+                (self.frame_no % 1_000_000) as f32,
+                quality.bubble_rate,
+                substeps as f32 * SIM_DT / quality.bubble_iters.max(1) as f32,
+            ],
+        };
+        let tag = FrameTag {
+            substeps,
+            particles: gfx.num_particles,
+            g_eff: g_local - a_local,
+            rot: self.bottle.rot,
         };
 
         let (view, proj) = self.view_proj();
@@ -313,28 +354,138 @@ impl App {
             bottle_pos: [self.bottle.pos.x, self.bottle.pos.y, self.bottle.pos.z, 0.0],
             fluid: [1.0, if self.foam { 1.0 } else { 0.0 }, 1.0, 1.0],
             misc: [if gfx.is_srgb() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            inv_model_grid: model_grid.inverse().to_cols_array_2d(),
+            grid: [GX as f32, GY as f32, GZ as f32, 0.0],
+            shape0: [shape.y_bot, shape.y_top, shape.rb, shape.rn],
+            shape1: [shape.sh0, shape.sh1, shape.rc, 0.0],
+            quality: [
+                quality.raymarch_steps as f32,
+                if quality.bubble_iters > 0 { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         };
 
         let gfx = self.gfx.as_mut().unwrap();
         let capture = self.capture_next.take();
-        let sort = self.frame_no % 8 == 0;
-        gfx.frame(&cam, &sim, substeps, sort, capture.as_deref());
+        let opts = FrameOpts {
+            substeps,
+            sort: self.frame_no % 8 == 0,
+            quality,
+            tag,
+            capture: capture.as_deref(),
+        };
+        let stats = gfx.frame(&cam, &sim, opts);
         self.frame_no += 1;
-        if self.frame_no % 30 == 0 && std::env::var_os("SHAKE_STATS").is_some() {
+        if self.frame_no % 30 == 0 && self.stats_log {
+            let gfx = self.gfx.as_ref().unwrap();
             log::info!("frame {} {}", self.frame_no, gfx.debug_stats());
+        }
+        if let Some(s) = stats {
+            self.on_stats(&s);
         }
 
         self.fps_frames += 1;
         let el = (now - self.fps_t).as_secs_f32();
         if el > 0.5 {
             let fps = self.fps_frames as f32 / el;
-            log::info!("{fps:.0} FPS, substeps {substeps}, particles {}", gfx.num_particles);
+            let gfx = self.gfx.as_ref().unwrap();
+            let gpu = match self.gpu_ms {
+                Some([so, si, po, re]) => format!(
+                    ", GPU {:.1} ms (시뮬 {:.1} + 기포/볼륨 {:.1} + 렌더 {:.1})",
+                    so + si + po + re,
+                    si + so,
+                    po,
+                    re
+                ),
+                None => String::new(),
+            };
+            log::info!(
+                "{fps:.0} FPS, substeps {substeps}, particles {}, 품질 {}{gpu}",
+                gfx.num_particles,
+                quality.name
+            );
             gfx.window.set_title(&format!(
-                "{TITLE} — {fps:.0} FPS, 입자 {}개, 서브스텝 {substeps}   |   {HELP}",
-                gfx.num_particles
+                "{TITLE} — {fps:.0} FPS{gpu}, 품질 {}, 입자 {}개, 서브스텝 {substeps}   |   {HELP}",
+                quality.name, gfx.num_particles
             ));
             self.fps_frames = 0;
             self.fps_t = now;
+        }
+    }
+
+    /// GPU 통계(1~3프레임 늦게 도착)로 손맛과 소리를 갱신한다.
+    fn on_stats(&mut self, s: &GpuStats) {
+        if s.gpu_ms.is_some() {
+            self.gpu_ms = s.gpu_ms;
+        }
+        let tag = s.tag;
+        if tag.substeps == 0 || tag.particles == 0 {
+            self.bottle.feedback = Vec3::ZERO;
+            if let Some(a) = &self.audio {
+                a.shared.set_levels(0.0, 0.0, 0.0);
+            }
+            return;
+        }
+        let n = tag.particles as f32;
+        let tau = (SIM_GRAVITY * DX / 9.81).sqrt();
+        let span = tag.substeps as f32 * SIM_DT;
+
+        // ---- 손맛: 물이 벽을 미는 힘 중 "물이 굳어 있었다면" 받았을 힘을 뺀 나머지 ----
+        // 벽이 물에 준 평균 힘 = 충격량/시간, 병이 받는 힘은 그 반대.
+        let f_bottle = -s.wall_impulse / span;
+        let slosh_sim = f_bottle / n - tag.g_eff; // 입자당, 시뮬레이션 단위
+        let slosh = tag.rot * (slosh_sim * DX / (tau * tau)); // m/s², 월드
+        let water = n * PARTICLE_MASS;
+        let target = if self.hand_feel {
+            (slosh * (water / (water + HAND_MASS))).clamp_length_max(40.0)
+        } else {
+            Vec3::ZERO
+        };
+        self.bottle.feedback = self.bottle.feedback.lerp(target, 0.5);
+
+        // ---- 소리 ----
+        let e = s.energy / n; // 입자당 운동에너지
+        let imp = s.impact / n / tag.substeps as f32 * 1000.0;
+        // 가만히 있을 때도 바닥에서 조금씩 생기는 값을 기준선으로 뺀다
+        self.impact_base = if imp < self.impact_base {
+            imp
+        } else {
+            self.impact_base + (imp - self.impact_base) * 0.01
+        };
+        let slosh_lvl = (e.sqrt() / 2.0).clamp(0.0, 1.0);
+        let splash_lvl = ((imp - self.impact_base - 8.0) / 90.0).clamp(0.0, 1.0);
+        let fizz_lvl = ((s.spawned[1] + s.spawned[2]) as f32 / 250.0).clamp(0.0, 1.0);
+        if let Some(a) = &self.audio {
+            a.shared.set_levels(slosh_lvl, splash_lvl.sqrt(), fizz_lvl);
+            let pings = (s.spawned[0] as f32 / 6.0).ceil() as u32;
+            if pings > 0 {
+                a.shared.add_bubbles(pings.min(10));
+            }
+        }
+        if self.stats_log && self.frame_no % 30 == 0 {
+            log::info!(
+                "sound e {e:.3} imp {imp:.2} base {:.2} | slosh {slosh_lvl:.2} splash {splash_lvl:.2} fizz {fizz_lvl:.2} | spawned {:?} | feel {:.2} m/s² {:?}",
+                self.impact_base,
+                s.spawned,
+                self.bottle.feedback.length(),
+                slosh_sim
+            );
+        }
+        if self.profile && self.frame_no % 30 == 0 {
+            if let Some([so, si, po, re]) = s.gpu_ms {
+                log::info!(
+                    "profile sort {so:.2} ms | sim {si:.2} ms ({} substeps, {:.3} ms/step) | post {po:.2} ms | render {re:.2} ms | total {:.2} ms",
+                    tag.substeps,
+                    si / tag.substeps as f32,
+                    so + si + po + re
+                );
+            }
+            if let Some([c, p2g, ug, g2p]) = s.kernel_ms {
+                log::info!(
+                    "kernels (1 substep): clear {c:.3} | p2g {p2g:.3} | update_grid {ug:.3} | g2p {g2p:.3} ms"
+                );
+            }
         }
     }
 }
@@ -351,6 +502,11 @@ impl ApplicationHandler for App {
         let mut gfx = pollster::block_on(Gfx::new(window));
         gfx.reset_particles(self.fill);
         self.gfx = Some(gfx);
+        let audio = audio::Audio::new();
+        if self.demo.is_some() {
+            audio.shared.muted.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.audio = Some(audio);
         self.last = Instant::now();
     }
 
@@ -459,6 +615,21 @@ impl ApplicationHandler for App {
                             self.reset_water();
                         }
                         KeyCode::KeyF => self.foam = !self.foam,
+                        KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 => {
+                            self.quality = match k {
+                                KeyCode::Digit1 => 0,
+                                KeyCode::Digit2 => 1,
+                                _ => 2,
+                            };
+                            log::info!("품질: {} ({k:?})", PRESETS[self.quality].name);
+                        }
+                        KeyCode::KeyH => self.hand_feel = !self.hand_feel,
+                        KeyCode::KeyM => {
+                            if let Some(a) = &self.audio {
+                                let m = &a.shared.muted;
+                                m.store(!m.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
                         KeyCode::KeyP => self.paused = !self.paused,
                         KeyCode::F12 => {
                             let dir = std::path::PathBuf::from("screenshots");

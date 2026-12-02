@@ -1,5 +1,6 @@
 ﻿//! GPU 자원: 시뮬레이션 컴퓨트 파이프라인과 렌더 패스들.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -20,10 +21,21 @@ pub const WALL_FRICTION: f32 = 0.07;
 pub const WALL_STICK: f32 = 0.32;
 pub const COHESION: f32 = 1.0;
 pub const SIM_GRAVITY: f32 = 0.3;
+/// 표면장력 계수(시뮬레이션 단위). 실제 물 0.072 N/m ≈ 1.5
+pub const SURFACE_TENSION: f32 = 1.5;
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const PARTICLE_BYTES: u64 = 80;
+/// 2차 입자(기포/거품/물보라) 링 버퍼 크기 — sim.wgsl의 BCAP과 같아야 한다
+pub const BCAP: u32 = 32768;
+const BUBBLE_BYTES: u64 = 48;
+/// 통계 버퍼: 0..16은 매 프레임 지우고, 16은 기포 링 버퍼 머리(누적)
+const STATS_WORDS: u64 = 32;
+const STATS_CLEAR: u64 = 16;
+const TS_COUNT: u32 = 16;
+const RB_SLOTS: usize = 4;
+const RB_BYTES: u64 = STATS_WORDS * 4 + TS_COUNT as u64 * 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -40,6 +52,12 @@ pub struct CamU {
     pub bottle_pos: [f32; 4],
     pub fluid: [f32; 4],
     pub misc: [f32; 4],
+    pub inv_model_grid: [[f32; 4]; 4],
+    pub grid: [f32; 4],
+    pub shape0: [f32; 4],
+    pub shape1: [f32; 4],
+    /// x: 레이마칭 최대 걸음(0이면 화면 공간 근사), y: 기포 그리기
+    pub quality: [f32; 4],
 }
 
 #[repr(C)]
@@ -54,6 +72,74 @@ pub struct SimU {
     pub shape0: [f32; 4],
     pub shape1: [f32; 4],
     pub wall: [f32; 4],
+    /// 표면장력 계수, 프레임 시드, 기포 생성률, 기포 갱신 dt
+    pub extra: [f32; 4],
+}
+
+/// GPU에서 읽어 온 한 프레임의 통계 (1~3프레임 늦게 도착)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuStats {
+    /// 입자 운동에너지 합 (시뮬레이션 단위, 입자 질량 1)
+    pub energy: f32,
+    /// 이 프레임 동안 벽이 물에 준 충격량 합 (병 좌표계, 시뮬레이션 단위)
+    pub wall_impulse: Vec3,
+    /// 벽에 부딪혀 사라진 법선 운동량 합
+    pub impact: f32,
+    /// 새로 생긴 기포/거품/물보라 수
+    pub spawned: [u32; 3],
+    /// GPU 시간(ms): 정렬, 시뮬레이션, 2차 입자+볼륨, 렌더링
+    pub gpu_ms: Option<[f32; 4]>,
+    /// SHAKE_PROFILE일 때 첫 서브스텝의 커널별 시간(ms): clear, p2g, update_grid, g2p
+    pub kernel_ms: Option<[f32; 4]>,
+    pub tag: FrameTag,
+}
+
+/// 통계와 함께 돌려받을 그 프레임의 정보
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameTag {
+    pub substeps: u32,
+    pub particles: u32,
+    /// 병 좌표계의 유효 중력(g − A), 시뮬레이션 단위
+    pub g_eff: Vec3,
+    pub rot: glam::Quat,
+}
+
+/// 품질 단계 (해상도는 그대로, 렌더링/2차 입자만 바꾼다)
+#[derive(Clone, Copy, Debug)]
+pub struct Quality {
+    pub name: &'static str,
+    pub raymarch_steps: u32,
+    pub smooth_passes: u32,
+    pub bubble_rate: f32,
+    pub bubble_iters: u32,
+}
+
+pub const PRESETS: [Quality; 3] = [
+    Quality { name: "낮음", raymarch_steps: 0, smooth_passes: 2, bubble_rate: 0.0, bubble_iters: 0 },
+    Quality { name: "보통", raymarch_steps: 96, smooth_passes: 3, bubble_rate: 0.08, bubble_iters: 3 },
+    Quality { name: "높음", raymarch_steps: 192, smooth_passes: 3, bubble_rate: 0.15, bubble_iters: 4 },
+];
+
+pub struct FrameOpts<'a> {
+    pub substeps: u32,
+    pub sort: bool,
+    pub quality: Quality,
+    pub tag: FrameTag,
+    pub capture: Option<&'a std::path::Path>,
+}
+
+struct Readback {
+    bufs: Vec<wgpu::Buffer>,
+    state: Vec<Arc<AtomicU8>>, // 0 비어 있음, 1 읽는 중, 2 준비됨
+    tags: Vec<(FrameTag, u32)>, // 그 프레임에 쓴 타임스탬프 수
+}
+
+struct Profiler {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    period_ns: f32,
+    /// 첫 서브스텝을 커널별로 따로 잰다(SHAKE_PROFILE)
+    kernels: bool,
 }
 
 struct Targets {
@@ -99,6 +185,14 @@ pub struct Gfx {
     p2g: wgpu::ComputePipeline,
     update_grid: wgpu::ComputePipeline,
     g2p: wgpu::ComputePipeline,
+    stats_energy: wgpu::ComputePipeline,
+    bubble_spawn: wgpu::ComputePipeline,
+    bubble_update: wgpu::ComputePipeline,
+    volume: wgpu::ComputePipeline,
+    stats_buf: wgpu::Buffer,
+    bubble_buf: wgpu::Buffer,
+    readback: Readback,
+    profiler: Option<Profiler>,
     sort: Sort,
 
     render_bg: wgpu::BindGroup,
@@ -116,7 +210,9 @@ pub struct Gfx {
     p_smooth_h: wgpu::RenderPipeline,
     p_smooth_v: wgpu::RenderPipeline,
     p_composite: wgpu::RenderPipeline,
+    p_bubble: wgpu::RenderPipeline,
     p_tonemap: wgpu::RenderPipeline,
+    vol_bg: wgpu::BindGroup,
 
     targets: Targets,
 }
@@ -140,9 +236,15 @@ impl Gfx {
             .expect("GPU 어댑터를 찾지 못했습니다");
         log::info!("GPU: {:?}", adapter.get_info());
 
+        let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("device"),
+                required_features: if timestamps {
+                    wgpu::Features::TIMESTAMP_QUERY
+                } else {
+                    wgpu::Features::empty()
+                },
                 required_limits: wgpu::Limits {
                     max_storage_buffer_binding_size: 256 << 20,
                     max_buffer_size: 256 << 20,
@@ -166,7 +268,12 @@ impl Gfx {
             .expect("surface config");
         config.format = format;
         // 수직 동기화: 모니터 주사율에 맞춰 GPU를 쉬게 한다
-        config.present_mode = wgpu::PresentMode::AutoVsync;
+        // SHAKE_NOVSYNC=1: 성능 측정용으로 끈다
+        config.present_mode = if std::env::var_os("SHAKE_NOVSYNC").is_some() {
+            wgpu::PresentMode::AutoNoVsync
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
         if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
             config.usage |= wgpu::TextureUsages::COPY_SRC; // 스크린샷(F12)
         }
@@ -202,6 +309,39 @@ impl Gfx {
             mapped_at_creation: false,
         });
 
+        let stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stats"),
+            size: STATS_WORDS * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bubble_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bubbles"),
+            size: BCAP as u64 * BUBBLE_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vol_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("water_volume"),
+                size: wgpu::Extent3d { width: GX, height: GY, depth_or_array_layers: GZ },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let vol_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vol_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         // ---------- 시뮬레이션 ----------
         let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sim_bgl"),
@@ -217,6 +357,26 @@ impl Gfx {
                     wgpu::ShaderStages::COMPUTE,
                     wgpu::BufferBindingType::Storage { read_only: false },
                 ),
+                buf_entry(
+                    3,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+                buf_entry(
+                    4,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    count: None,
+                },
             ],
         });
         let sim_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -226,6 +386,12 @@ impl Gfx {
                 wgpu::BindGroupEntry { binding: 0, resource: sim_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: particle_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: grid_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: stats_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: bubble_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&vol_view),
+                },
             ],
         });
         let sim_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -251,6 +417,10 @@ impl Gfx {
         let p2g = cp("p2g");
         let update_grid = cp("update_grid");
         let g2p = cp("g2p");
+        let stats_energy = cp("stats_energy");
+        let bubble_spawn = cp("bubble_spawn");
+        let bubble_update = cp("bubble_update");
+        let volume = cp("volume");
 
         // ---------- 입자 정렬(메모리 지역성) ----------
         let sort_tmp = device.create_buffer(&wgpu::BufferDescriptor {
@@ -340,6 +510,11 @@ impl Gfx {
                     wgpu::ShaderStages::VERTEX,
                     wgpu::BufferBindingType::Storage { read_only: true },
                 ),
+                buf_entry(
+                    2,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
             ],
         });
         let render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -348,6 +523,7 @@ impl Gfx {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: particle_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: bubble_buf.as_entire_binding() },
             ],
         });
         let tex_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..4)
@@ -367,6 +543,36 @@ impl Gfx {
             entries: &tex_entries,
         });
 
+        let vol_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vol_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let vol_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vol_bg"),
+            layout: &vol_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vol_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&vol_sampler) },
+            ],
+        });
+
         let rmod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("render.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/render.wgsl").into()),
@@ -379,6 +585,11 @@ impl Gfx {
         let layout1 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("layout1"),
             bind_group_layouts: &[Some(&render_bgl), Some(&tex_bgl)],
+            immediate_size: 0,
+        });
+        let layout2 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("layout2"),
+            bind_group_layouts: &[Some(&render_bgl), Some(&tex_bgl), Some(&vol_bgl)],
             immediate_size: 0,
         });
 
@@ -470,8 +681,12 @@ impl Gfx {
         let p_smooth_v =
             pipe("smooth_v", &layout1, "fs_tri", "smooth_v", F::R32Float, None, None, None, false);
         let p_composite = pipe(
-            "composite", &layout1, "fs_tri", "composite_fs", HDR, None,
+            "composite", &layout2, "fs_tri", "composite_fs", HDR, None,
             Some((Cmp::Always, true)), None, false,
+        );
+        let p_bubble = pipe(
+            "bubbles", &layout1, "bubble_vs", "bubble_fs", HDR, Some(premul),
+            Some((Cmp::Always, false)), None, false,
         );
         let p_tonemap =
             pipe("tonemap", &layout1, "fs_tri", "tonemap_fs", format, None, None, None, false);
@@ -487,6 +702,37 @@ impl Gfx {
             contents: bytemuck::cast_slice(&mesh.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+
+        let readback = Readback {
+            bufs: (0..RB_SLOTS)
+                .map(|_| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("readback"),
+                        size: RB_BYTES,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                })
+                .collect(),
+            state: (0..RB_SLOTS).map(|_| Arc::new(AtomicU8::new(0))).collect(),
+            tags: vec![(FrameTag::default(), 0); RB_SLOTS],
+        };
+        let profiler = timestamps.then(|| Profiler {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: TS_COUNT,
+            }),
+            resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ts_resolve"),
+                size: TS_COUNT as u64 * 8,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            period_ns: queue.get_timestamp_period(),
+            kernels: std::env::var_os("SHAKE_PROFILE").is_some(),
+        });
+        log::info!("GPU 타임스탬프 프로파일링: {}", if timestamps { "사용" } else { "지원 안 함" });
 
         let dummy = make_tex(&device, 1, 1, HDR, "dummy");
         let targets = make_targets(&device, &tex_bgl, &dummy, config.width, config.height);
@@ -508,6 +754,14 @@ impl Gfx {
             p2g,
             update_grid,
             g2p,
+            stats_energy,
+            bubble_spawn,
+            bubble_update,
+            volume,
+            stats_buf,
+            bubble_buf,
+            readback,
+            profiler,
             sort,
             render_bg,
             tex_bgl,
@@ -523,7 +777,9 @@ impl Gfx {
             p_smooth_h,
             p_smooth_v,
             p_composite,
+            p_bubble,
             p_tonemap,
+            vol_bg,
             targets,
         }
     }
@@ -551,6 +807,8 @@ impl Gfx {
         }
         self.queue.write_buffer(&self.particle_buf, 0, bytemuck::cast_slice(&data));
         self.num_particles = n;
+        let zeros = vec![0u8; (BCAP as u64 * BUBBLE_BYTES) as usize];
+        self.queue.write_buffer(&self.bubble_buf, 0, &zeros);
     }
 
     /// 디버그: 입자 버퍼를 읽어 속도/밀도/높이 통계를 문자열로 (SHAKE_STATS=1)
@@ -599,38 +857,45 @@ impl Gfx {
         self.srgb
     }
 
-    /// 한 프레임: 시뮬레이션 서브스텝 + 렌더링. `capture`가 있으면 결과를 PNG로 저장.
-    pub fn frame(
-        &mut self,
-        cam: &CamU,
-        sim: &SimU,
-        substeps: u32,
-        sort: bool,
-        capture: Option<&std::path::Path>,
-    ) {
+    /// 한 프레임: 시뮬레이션 서브스텝 + 2차 입자 + 렌더링.
+    /// 반환값은 몇 프레임 전에 요청한 GPU 통계(준비된 것이 있으면).
+    pub fn frame(&mut self, cam: &CamU, sim: &SimU, opts: FrameOpts) -> Option<GpuStats> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return;
+                return None;
             }
-            _ => return,
+            _ => return None,
         };
         let view = frame.texture.create_view(&Default::default());
 
         self.queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(cam));
         self.queue.write_buffer(&self.sim_buf, 0, bytemuck::bytes_of(sim));
+        self.queue
+            .write_buffer(&self.stats_buf, 0, &[0u8; (STATS_CLEAR * 4) as usize]);
+
+        // 이번 프레임 통계를 받을 빈 칸
+        let slot = self.readback.state.iter().position(|s| s.load(Ordering::Acquire) == 0);
+        let ts = |b: u32, e: u32| {
+            self.profiler.as_ref().map(|p| wgpu::ComputePassTimestampWrites {
+                query_set: &p.set,
+                beginning_of_pass_write_index: Some(b),
+                end_of_pass_write_index: Some(e),
+            })
+        };
 
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let n = self.num_particles;
+        let parts = n.div_ceil(64);
 
         // ---------- 입자 정렬 ----------
-        if sort && self.num_particles > 0 {
-            let parts = self.num_particles.div_ceil(64);
-            {
-                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("sort"),
-                    timestamp_writes: None,
-                });
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sort"),
+                timestamp_writes: ts(0, 1),
+            });
+            if opts.sort && n > 0 {
                 cpass.set_bind_group(0, &self.sort.bg, &[]);
                 cpass.set_pipeline(&self.sort.clear);
                 cpass.dispatch_workgroups(self.sort.nbins.div_ceil(64), 1, 1);
@@ -641,42 +906,90 @@ impl Gfx {
                 cpass.set_pipeline(&self.sort.scatter);
                 cpass.dispatch_workgroups(parts, 1, 1);
             }
-            enc.copy_buffer_to_buffer(
-                &self.sort.tmp,
-                0,
-                &self.particle_buf,
-                0,
-                self.num_particles as u64 * PARTICLE_BYTES,
-            );
+        }
+        if opts.sort && n > 0 {
+            enc.copy_buffer_to_buffer(&self.sort.tmp, 0, &self.particle_buf, 0, n as u64 * PARTICLE_BYTES);
         }
 
         // ---------- 시뮬레이션 ----------
-        if substeps > 0 && self.num_particles > 0 {
-            let cells = (GX * GY * GZ).div_ceil(64);
-            let parts = self.num_particles.div_ceil(64);
+        let cells = (GX * GY * GZ).div_ceil(64);
+        let kernels = self.profiler.as_ref().is_some_and(|p| p.kernels) && n > 0 && opts.substeps > 1;
+        if kernels {
+            // 첫 서브스텝: 커널마다 따로 패스를 열어 시간을 잰다
+            let steps: [(&wgpu::ComputePipeline, u32); 4] = [
+                (&self.clear_grid, cells),
+                (&self.p2g, parts),
+                (&self.update_grid, cells),
+                (&self.g2p, parts),
+            ];
+            for (k, (pipe, groups)) in steps.into_iter().enumerate() {
+                let k = k as u32;
+                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sim_kernel"),
+                    timestamp_writes: ts(8 + 2 * k, 9 + 2 * k),
+                });
+                cpass.set_bind_group(0, &self.sim_bg, &[]);
+                cpass.set_pipeline(pipe);
+                cpass.dispatch_workgroups(groups, 1, 1);
+            }
+        }
+        {
             let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sim"),
-                timestamp_writes: None,
+                timestamp_writes: ts(2, 3),
             });
             cpass.set_bind_group(0, &self.sim_bg, &[]);
-            for _ in 0..substeps {
-                cpass.set_pipeline(&self.clear_grid);
-                cpass.dispatch_workgroups(cells, 1, 1);
-                cpass.set_pipeline(&self.p2g);
+            if n > 0 {
+                for _ in (kernels as u32)..opts.substeps {
+                    cpass.set_pipeline(&self.clear_grid);
+                    cpass.dispatch_workgroups(cells, 1, 1);
+                    cpass.set_pipeline(&self.p2g);
+                    cpass.dispatch_workgroups(parts, 1, 1);
+                    cpass.set_pipeline(&self.update_grid);
+                    cpass.dispatch_workgroups(cells, 1, 1);
+                    cpass.set_pipeline(&self.g2p);
+                    cpass.dispatch_workgroups(parts, 1, 1);
+                }
+            }
+        }
+        // ---------- 프레임당 한 번: 통계, 2차 입자, 볼륨 ----------
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("post"),
+                timestamp_writes: ts(4, 5),
+            });
+            cpass.set_bind_group(0, &self.sim_bg, &[]);
+            if n > 0 {
+                cpass.set_pipeline(&self.stats_energy);
                 cpass.dispatch_workgroups(parts, 1, 1);
-                cpass.set_pipeline(&self.update_grid);
-                cpass.dispatch_workgroups(cells, 1, 1);
-                cpass.set_pipeline(&self.g2p);
-                cpass.dispatch_workgroups(parts, 1, 1);
+                if opts.substeps > 0 && opts.quality.bubble_iters > 0 {
+                    cpass.set_pipeline(&self.bubble_spawn);
+                    cpass.dispatch_workgroups(parts, 1, 1);
+                    cpass.set_pipeline(&self.bubble_update);
+                    for _ in 0..opts.quality.bubble_iters {
+                        cpass.dispatch_workgroups(BCAP / 64, 1, 1);
+                    }
+                }
+                if opts.quality.raymarch_steps > 0 {
+                    cpass.set_pipeline(&self.volume);
+                    cpass.dispatch_workgroups(GX.div_ceil(4), GY.div_ceil(4), GZ.div_ceil(4));
+                }
             }
         }
 
         let t = &self.targets;
         let black = wgpu::Color::BLACK;
+        let rts = |i: u32, begin: bool| {
+            self.profiler.as_ref().map(|p| wgpu::RenderPassTimestampWrites {
+                query_set: &p.set,
+                beginning_of_pass_write_index: begin.then_some(i),
+                end_of_pass_write_index: (!begin).then_some(i),
+            })
+        };
 
         // 1~2. 배경 + 병 뒷면 → scene
         {
-            let mut rp = begin(&mut enc, &t.scene, Some(black), None, "scene");
+            let mut rp = begin(&mut enc, &t.scene, Some(black), None, "scene", rts(6, true));
             rp.set_bind_group(0, &self.render_bg, &[]);
             rp.set_pipeline(&self.p_bg);
             rp.draw(0..3, 0..1);
@@ -688,57 +1001,86 @@ impl Gfx {
         // 3. 입자 깊이
         {
             let far = wgpu::Color { r: 1e6, g: 0.0, b: 0.0, a: 0.0 };
-            let mut rp = begin(&mut enc, &t.depth_a, Some(far), Some(&t.fluid_z), "depth");
+            let mut rp = begin(&mut enc, &t.depth_a, Some(far), Some(&t.fluid_z), "depth", None);
             rp.set_bind_group(0, &self.render_bg, &[]);
             rp.set_pipeline(&self.p_depth);
-            rp.draw(0..6, 0..self.num_particles);
+            rp.draw(0..6, 0..n);
         }
         // 4. 두께 + 거품
         {
-            let mut rp = begin(&mut enc, &t.thick, Some(black), None, "thick");
+            let mut rp = begin(&mut enc, &t.thick, Some(black), None, "thick", None);
             rp.set_bind_group(0, &self.render_bg, &[]);
             rp.set_pipeline(&self.p_thick);
-            rp.draw(0..6, 0..self.num_particles);
+            rp.draw(0..6, 0..n);
         }
-        // 5. 깊이 부드럽게 (가로/세로 3회 반복)
-        for _ in 0..3 {
+        // 5. 깊이 부드럽게 (가로/세로 반복)
+        for _ in 0..opts.quality.smooth_passes {
             {
-                let mut rp = begin(&mut enc, &t.depth_b, None, None, "smooth_h");
+                let mut rp = begin(&mut enc, &t.depth_b, None, None, "smooth_h", None);
                 rp.set_bind_group(0, &self.render_bg, &[]);
                 rp.set_bind_group(1, &t.bg_smooth_h, &[]);
                 rp.set_pipeline(&self.p_smooth_h);
                 rp.draw(0..3, 0..1);
             }
             {
-                let mut rp = begin(&mut enc, &t.depth_a, None, None, "smooth_v");
+                let mut rp = begin(&mut enc, &t.depth_a, None, None, "smooth_v", None);
                 rp.set_bind_group(0, &self.render_bg, &[]);
                 rp.set_bind_group(1, &t.bg_smooth_v, &[]);
                 rp.set_pipeline(&self.p_smooth_v);
                 rp.draw(0..3, 0..1);
             }
         }
-        // 6. 물 합성 + 7. 병 앞면/뚜껑 → hdr
+        // 6. 물 합성 + 7. 기포/거품 + 8. 병 앞면/뚜껑 → hdr
         {
-            let mut rp = begin(&mut enc, &t.hdr, Some(black), Some(&t.main_z), "composite");
+            let mut rp = begin(&mut enc, &t.hdr, Some(black), Some(&t.main_z), "composite", None);
             rp.set_bind_group(0, &self.render_bg, &[]);
             rp.set_bind_group(1, &t.bg_composite, &[]);
+            rp.set_bind_group(2, &self.vol_bg, &[]);
             rp.set_pipeline(&self.p_composite);
             rp.draw(0..3, 0..1);
+            if opts.quality.bubble_iters > 0 {
+                rp.set_bind_group(1, &t.bg_smooth_h, &[]);
+                rp.set_pipeline(&self.p_bubble);
+                rp.draw(0..6, 0..BCAP);
+            }
             rp.set_pipeline(&self.p_mesh_front);
             rp.set_vertex_buffer(0, self.mesh_vb.slice(..));
             rp.set_index_buffer(self.mesh_ib.slice(..), wgpu::IndexFormat::Uint32);
             rp.draw_indexed(0..self.mesh_count, 0, 0..1);
         }
-        // 8. 톤매핑 → 화면
+        // 9. 톤매핑 → 화면
         {
-            let mut rp = begin(&mut enc, &view, Some(black), None, "tonemap");
+            let mut rp = begin(&mut enc, &view, Some(black), None, "tonemap", rts(7, false));
             rp.set_bind_group(0, &self.render_bg, &[]);
             rp.set_bind_group(1, &t.bg_tonemap, &[]);
             rp.set_pipeline(&self.p_tonemap);
             rp.draw(0..3, 0..1);
         }
 
-        let readback = capture
+        // 통계/타임스탬프를 읽기 버퍼로
+        if let Some(i) = slot {
+            enc.copy_buffer_to_buffer(&self.stats_buf, 0, &self.readback.bufs[i], 0, STATS_WORDS * 4);
+            // 이번 프레임에 실제로 쓴 타임스탬프만 읽는다(안 쓴 쿼리는 읽지 않는다)
+            let used = match &self.profiler {
+                Some(_) if kernels => TS_COUNT,
+                Some(_) => 8,
+                None => 0,
+            };
+            if let Some(p) = &self.profiler {
+                enc.resolve_query_set(&p.set, 0..used, &p.resolve, 0);
+                enc.copy_buffer_to_buffer(
+                    &p.resolve,
+                    0,
+                    &self.readback.bufs[i],
+                    STATS_WORDS * 4,
+                    used as u64 * 8,
+                );
+            }
+            self.readback.tags[i] = (opts.tag, used);
+        }
+
+        let readback = opts
+            .capture
             .filter(|_| self.config.usage.contains(wgpu::TextureUsages::COPY_SRC))
             .map(|path| {
                 let (w, h) = (self.config.width, self.config.height);
@@ -768,35 +1110,82 @@ impl Gfx {
         self.window.pre_present_notify();
         self.queue.present(frame);
 
+        if let Some(i) = slot {
+            let st = self.readback.state[i].clone();
+            st.store(1, Ordering::Release);
+            self.readback.bufs[i].map_async(wgpu::MapMode::Read, .., move |r| {
+                st.store(if r.is_ok() { 2 } else { 0 }, Ordering::Release);
+            });
+        }
+
         if let Some((buf, row, w, h, path)) = readback {
             buf.map_async(wgpu::MapMode::Read, .., |_| {});
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-            let Ok(data) = buf.get_mapped_range(..) else {
-                log::error!("스크린샷 버퍼를 읽지 못했습니다");
-                return;
-            };
-            let bgra = matches!(
-                self.config.format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-            );
-            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h {
-                let line = &data[(y * row) as usize..(y * row + w * 4) as usize];
-                for px in line.chunks_exact(4) {
-                    if bgra {
-                        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-                    } else {
-                        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            if let Ok(data) = buf.get_mapped_range(..) {
+                let bgra = matches!(
+                    self.config.format,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+                );
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h {
+                    let line = &data[(y * row) as usize..(y * row + w * 4) as usize];
+                    for px in line.chunks_exact(4) {
+                        if bgra {
+                            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                        } else {
+                            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                        }
                     }
                 }
-            }
-            drop(data);
-            if let Err(e) = save_png(&path, w, h, &rgba) {
-                log::error!("스크린샷 저장 실패: {e}");
+                drop(data);
+                if let Err(e) = save_png(&path, w, h, &rgba) {
+                    log::error!("스크린샷 저장 실패: {e}");
+                } else {
+                    log::info!("스크린샷 저장: {}", path.display());
+                }
             } else {
-                log::info!("스크린샷 저장: {}", path.display());
+                log::error!("스크린샷 버퍼를 읽지 못했습니다");
             }
         }
+
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.take_stats()
+    }
+
+    /// 준비된 통계 중 가장 오래된 것 하나를 꺼낸다(나머지는 다음 프레임에).
+    fn take_stats(&mut self) -> Option<GpuStats> {
+        let i = (0..RB_SLOTS).find(|&i| self.readback.state[i].load(Ordering::Acquire) == 2)?;
+        let buf = &self.readback.bufs[i];
+        let (tag, used) = self.readback.tags[i];
+        let mut out = GpuStats { tag, ..Default::default() };
+        if let Ok(data) = buf.get_mapped_range(..) {
+            let w: &[i32] = bytemuck::cast_slice(&data[..(STATS_WORDS * 4) as usize]);
+            out.energy = w[0] as f32 / 16.0;
+            out.wall_impulse = Vec3::new(w[1] as f32, w[2] as f32, w[3] as f32) / 32.0;
+            out.impact = w[4] as f32 / 32.0;
+            out.spawned = [w[5] as u32, w[6] as u32, w[7] as u32];
+            if used >= 8 && let Some(p) = &self.profiler {
+                let t: &[u64] = bytemuck::cast_slice(&data[(STATS_WORDS * 4) as usize..]);
+                let ms = |a: usize, b: usize| {
+                    (t[b].wrapping_sub(t[a]) as f64 * p.period_ns as f64 / 1e6) as f32
+                };
+                let ok = |v: f32| if v.is_finite() && v >= 0.0 && v < 1000.0 { v } else { 0.0 };
+                let k = if used >= 16 {
+                    [ok(ms(8, 9)), ok(ms(10, 11)), ok(ms(12, 13)), ok(ms(14, 15))]
+                } else {
+                    [0.0; 4]
+                };
+                // 따로 잰 첫 서브스텝도 시뮬레이션 시간에 넣는다
+                let sim = ok(ms(2, 3)) + k.iter().sum::<f32>();
+                out.gpu_ms = Some([ok(ms(0, 1)), sim, ok(ms(4, 5)), ok(ms(6, 7))]);
+                if used >= 16 {
+                    out.kernel_ms = Some(k);
+                }
+            }
+        }
+        buf.unmap();
+        self.readback.state[i].store(0, Ordering::Release);
+        Some(out)
     }
 }
 
@@ -903,6 +1292,7 @@ fn begin<'a>(
     clear: Option<wgpu::Color>,
     depth: Option<&'a wgpu::TextureView>,
     label: &str,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'a>>,
 ) -> wgpu::RenderPass<'a> {
     enc.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
@@ -926,7 +1316,7 @@ fn begin<'a>(
             }),
             stencil_ops: None,
         }),
-        timestamp_writes: None,
+        timestamp_writes,
         occlusion_query_set: None,
         multiview_mask: None,
     })
