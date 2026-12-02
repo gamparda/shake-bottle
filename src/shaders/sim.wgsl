@@ -13,6 +13,7 @@ struct Params {
     shape1: vec4<f32>,    // 어깨 시작, 어깨 끝, 바닥 모서리 반지름, -
     wall: vec4<f32>,      // 벽 부착력, 운동 마찰 감속, 응집력(허용 음압), 정지 마찰 감속
     extra: vec4<f32>,     // 표면장력 계수, 프레임 시드, 기포 생성률, 기포 갱신 dt
+    proj: vec4<f32>,      // 압력 투영: 반복 수(0이면 끔), 물 칸 질량 기준, 밀도 보정 κ, SOR ω
 };
 
 struct Particle {
@@ -44,6 +45,9 @@ struct Bubble {
 @group(0) @binding(3) var<storage, read_write> stats: array<atomic<i32>>;
 @group(0) @binding(4) var<storage, read_write> bubbles: array<Bubble>;
 @group(0) @binding(5) var vol: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(6) var<storage, read_write> pres: array<f32>;
+@group(0) @binding(7) var<storage, read_write> rhs: array<f32>;
+@group(0) @binding(8) var<storage, read_write> flags: array<u32>;
 
 // 부동소수 원자 덧셈이 없으므로 고정소수점으로 누적한다.
 const FP: f32 = 1e6;
@@ -547,4 +551,134 @@ fn volume(@builtin(global_invocation_id) id: vec3<u32>) {
     let b = gidx(vec3<i32>(id));
     let m = dec(atomicLoad(&grid[b + 3]));
     textureStore(vol, id, vec4<f32>(m / P.omega.w, 0.0, 0.0, 1.0));
+}
+
+// ---------- 압력 투영(비압축, 실험) ----------
+// 격자 노드에서 ∇²p = (∇·v + κ·max(ρ/ρ0−1, 0)/dt)/dt 를 적흑 SOR로 풀고 v −= dt∇p.
+// 칸 종류: 0 공기(p=0), 1 물, 2 벽(노이만). 압력은 다음 서브스텝으로 이어서 쓴다(웜 스타트).
+
+fn cell_of(i: u32) -> vec3<i32> {
+    let ii = i32(i);
+    return vec3<i32>(ii % P.dims.x, (ii / P.dims.x) % P.dims.y, ii / (P.dims.x * P.dims.y));
+}
+
+fn cidx(c: vec3<i32>) -> i32 {
+    return c.x + c.y * P.dims.x + c.z * P.dims.x * P.dims.y;
+}
+
+fn solid_at(c: vec3<i32>) -> bool {
+    if (any(c < vec3<i32>(1)) || any(c > P.dims.xyz - 2)) { return true; }
+    return bottle_sdf(vec3<f32>(c) + 0.5 - P.center.xyz) > -0.5;
+}
+
+fn gvel(ci: i32) -> vec3<f32> {
+    let b = ci * 4;
+    return vec3<f32>(
+        bitcast<f32>(atomicLoad(&grid[b])),
+        bitcast<f32>(atomicLoad(&grid[b + 1])),
+        bitcast<f32>(atomicLoad(&grid[b + 2])),
+    );
+}
+
+fn gmass(ci: i32) -> f32 {
+    return dec(atomicLoad(&grid[ci * 4 + 3]));
+}
+
+@compute @workgroup_size(64)
+fn proj_rhs(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = u32(P.dims.x * P.dims.y * P.dims.z);
+    if (id.x >= n) { return; }
+    let c = cell_of(id.x);
+    let ci = i32(id.x);
+    let m = gmass(ci);
+    var f = 0u;
+    if (solid_at(c)) { f = 2u; } else if (m > P.proj.y) { f = 1u; }
+    flags[id.x] = f;
+    if (f != 1u) {
+        pres[id.x] = 0.0;
+        rhs[id.x] = 0.0;
+        return;
+    }
+    let v0 = gvel(ci);
+    var div = 0.0;
+    for (var a = 0; a < 3; a++) {
+        var e = vec3<i32>(0);
+        e[a] = 1;
+        var vp = v0[a];
+        var vm = v0[a];
+        let cp = c + e;
+        let cm = c - e;
+        if (solid_at(cp)) { vp = 0.0; } else if (gmass(cidx(cp)) > 1e-3) { vp = gvel(cidx(cp))[a]; }
+        if (solid_at(cm)) { vm = 0.0; } else if (gmass(cidx(cm)) > 1e-3) { vm = gvel(cidx(cm))[a]; }
+        div += (vp - vm) * 0.5;
+    }
+    let dt = P.gravity.w;
+    let comp = max(m / P.omega.w - 1.0, 0.0);
+    rhs[id.x] = (div + P.proj.z * comp / dt) / dt;
+}
+
+fn proj_relax(i: u32, color: i32) {
+    let n = u32(P.dims.x * P.dims.y * P.dims.z);
+    if (i >= n || flags[i] != 1u) { return; }
+    let c = cell_of(i);
+    // 중심차분 기울기의 발산 = 두 칸 떨어진 이웃의 라플라시안(넓은 스텐실). 같은 연산자를 써야 진짜 투영이 된다.
+    // 두 칸 이웃끼리 색이 갈리도록 (x/2 + y/2 + z/2)의 홀짝으로 칠한다.
+    if ((((c.x >> 1u) + (c.y >> 1u) + (c.z >> 1u)) & 1) != color) { return; }
+    var sum = 0.0;
+    var k = 0.0;
+    for (var a = 0; a < 6; a++) {
+        var e = vec3<i32>(0);
+        e[a % 3] = select(-2, 2, a < 3);
+        let cn = clamp(c + e, vec3<i32>(0), P.dims.xyz - 1);
+        let j = cidx(cn);
+        let f = flags[j];
+        if (f == 2u || any(cn != c + e)) { continue; }
+        k += 1.0;
+        if (f == 1u) { sum += pres[j]; }
+    }
+    if (k < 0.5) { return; }
+    let pn = (sum - 4.0 * rhs[i]) / k;
+    pres[i] = mix(pres[i], pn, P.proj.w);
+}
+
+@compute @workgroup_size(64)
+fn proj_red(@builtin(global_invocation_id) id: vec3<u32>) { proj_relax(id.x, 0); }
+
+@compute @workgroup_size(64)
+fn proj_black(@builtin(global_invocation_id) id: vec3<u32>) { proj_relax(id.x, 1); }
+
+@compute @workgroup_size(64)
+fn proj_apply(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = u32(P.dims.x * P.dims.y * P.dims.z);
+    if (id.x >= n || flags[id.x] == 2u) { return; }
+    let ci = i32(id.x);
+    if (gmass(ci) <= 1e-6) { return; }
+    let c = cell_of(id.x);
+    let p0 = pres[id.x];
+    var gp = vec3<f32>(0.0);
+    for (var a = 0; a < 3; a++) {
+        var e = vec3<i32>(0);
+        e[a] = 1;
+        let jp = cidx(c + e);
+        let jm = cidx(c - e);
+        let pp = select(pres[jp], p0, flags[jp] == 2u);
+        let pm = select(pres[jm], p0, flags[jm] == 2u);
+        gp[a] = (pp - pm) * 0.5;
+    }
+    let dt = P.gravity.w;
+    var v = gvel(ci) - dt * gp;
+    let r = vec3<f32>(c) + 0.5 - P.center.xyz;
+    let d = bottle_sdf(r);
+    if (d > -2.0) {
+        let nrm = bottle_normal(r);
+        let vn = dot(v, nrm);
+        if (vn > 0.0) { v -= vn * nrm; }
+    }
+    let sp = length(v);
+    let vmax = 0.9 / dt;
+    if (sp > vmax) { v *= vmax / sp; }
+    let b = ci * 4;
+    atomicStore(&grid[b], bitcast<i32>(v.x));
+    atomicStore(&grid[b + 1], bitcast<i32>(v.y));
+    atomicStore(&grid[b + 2], bitcast<i32>(v.z));
 }

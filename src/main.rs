@@ -145,6 +145,10 @@ struct App {
     gpu_ms: Option<[f32; 4]>,
     profile: bool,
     stats_log: bool,
+    /// 실험: SHAKE_PROJ=<반복 수>, SHAKE_DT, SHAKE_K
+    proj_iters: u32,
+    sim_dt: f32,
+    stiffness: f32,
 }
 
 impl App {
@@ -223,6 +227,9 @@ impl App {
             gpu_ms: None,
             profile: std::env::var_os("SHAKE_PROFILE").is_some(),
             stats_log: std::env::var_os("SHAKE_STATS").is_some(),
+            proj_iters: env_num("SHAKE_PROJ", 0.0) as u32,
+            sim_dt: env_num("SHAKE_DT", SIM_DT),
+            stiffness: env_num("SHAKE_K", STIFFNESS),
         }
     }
 
@@ -297,7 +304,7 @@ impl App {
         let substeps = if self.paused {
             0
         } else {
-            ((dt / tau / SIM_DT).ceil() as u32).clamp(1, 32)
+            ((dt / tau / self.sim_dt).ceil() as u32).clamp(1, 32)
         };
 
         let inv_rot = self.bottle.rot.inverse();
@@ -311,8 +318,8 @@ impl App {
         let gfx = self.gfx.as_ref().unwrap();
         let sim = SimU {
             dims: [GX as i32, GY as i32, GZ as i32, gfx.num_particles as i32],
-            gravity: [g_local.x, g_local.y, g_local.z, SIM_DT],
-            accel: [a_local.x, a_local.y, a_local.z, STIFFNESS],
+            gravity: [g_local.x, g_local.y, g_local.z, self.sim_dt],
+            accel: [a_local.x, a_local.y, a_local.z, self.stiffness],
             omega: [w_local.x, w_local.y, w_local.z, REST_DENSITY],
             alpha: [al_local.x, al_local.y, al_local.z, 0.02],
             center: [center.x, center.y, center.z, if self.foam { 1.0 } else { 0.0 }],
@@ -323,8 +330,9 @@ impl App {
                 SURFACE_TENSION,
                 (self.frame_no % 1_000_000) as f32,
                 quality.bubble_rate,
-                substeps as f32 * SIM_DT / quality.bubble_iters.max(1) as f32,
+                substeps as f32 * self.sim_dt / quality.bubble_iters.max(1) as f32,
             ],
+            proj: [self.proj_iters as f32, REST_DENSITY * 0.5, 0.3, 1.6],
         };
         let tag = FrameTag {
             substeps,
@@ -374,6 +382,7 @@ impl App {
             quality,
             tag,
             capture: capture.as_deref(),
+            proj_iters: self.proj_iters,
         };
         let stats = gfx.frame(&cam, &sim, opts);
         self.frame_no += 1;
@@ -429,7 +438,7 @@ impl App {
         }
         let n = tag.particles as f32;
         let tau = (SIM_GRAVITY * DX / 9.81).sqrt();
-        let span = tag.substeps as f32 * SIM_DT;
+        let span = tag.substeps as f32 * self.sim_dt;
 
         // ---- 손맛: 물이 벽을 미는 힘 중 "물이 굳어 있었다면" 받았을 힘을 뺀 나머지 ----
         // 벽이 물에 준 평균 힘 = 충격량/시간, 병이 받는 힘은 그 반대.
@@ -653,6 +662,10 @@ impl ApplicationHandler for App {
             g.window.request_redraw();
         }
     }
+}
+
+fn env_num(name: &str, default: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 fn main() {

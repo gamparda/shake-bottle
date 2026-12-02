@@ -74,6 +74,8 @@ pub struct SimU {
     pub wall: [f32; 4],
     /// 표면장력 계수, 프레임 시드, 기포 생성률, 기포 갱신 dt
     pub extra: [f32; 4],
+    /// 압력 투영: 반복 수(0이면 끔), 물 칸 질량 기준, 밀도 보정 κ, SOR ω
+    pub proj: [f32; 4],
 }
 
 /// GPU에서 읽어 온 한 프레임의 통계 (1~3프레임 늦게 도착)
@@ -126,6 +128,8 @@ pub struct FrameOpts<'a> {
     pub quality: Quality,
     pub tag: FrameTag,
     pub capture: Option<&'a std::path::Path>,
+    /// 압력 투영 반복 수(0이면 끔)
+    pub proj_iters: u32,
 }
 
 struct Readback {
@@ -189,6 +193,7 @@ pub struct Gfx {
     bubble_spawn: wgpu::ComputePipeline,
     bubble_update: wgpu::ComputePipeline,
     volume: wgpu::ComputePipeline,
+    proj: [wgpu::ComputePipeline; 4],
     stats_buf: wgpu::Buffer,
     bubble_buf: wgpu::Buffer,
     readback: Readback,
@@ -342,6 +347,18 @@ impl Gfx {
             ..Default::default()
         });
 
+        let proj_bufs: Vec<wgpu::Buffer> = ["pressure", "rhs", "flags"]
+            .iter()
+            .map(|l| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(l),
+                    size: (GX * GY * GZ) as u64 * 4,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+
         // ---------- 시뮬레이션 ----------
         let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sim_bgl"),
@@ -377,6 +394,9 @@ impl Gfx {
                     },
                     count: None,
                 },
+                buf_entry(6, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }),
+                buf_entry(7, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }),
+                buf_entry(8, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }),
             ],
         });
         let sim_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -392,6 +412,9 @@ impl Gfx {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&vol_view),
                 },
+                wgpu::BindGroupEntry { binding: 6, resource: proj_bufs[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: proj_bufs[1].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: proj_bufs[2].as_entire_binding() },
             ],
         });
         let sim_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -421,6 +444,7 @@ impl Gfx {
         let bubble_spawn = cp("bubble_spawn");
         let bubble_update = cp("bubble_update");
         let volume = cp("volume");
+        let proj = [cp("proj_rhs"), cp("proj_red"), cp("proj_black"), cp("proj_apply")];
 
         // ---------- 입자 정렬(메모리 지역성) ----------
         let sort_tmp = device.create_buffer(&wgpu::BufferDescriptor {
@@ -758,6 +782,7 @@ impl Gfx {
             bubble_spawn,
             bubble_update,
             volume,
+            proj,
             stats_buf,
             bubble_buf,
             readback,
@@ -947,6 +972,18 @@ impl Gfx {
                     cpass.dispatch_workgroups(parts, 1, 1);
                     cpass.set_pipeline(&self.update_grid);
                     cpass.dispatch_workgroups(cells, 1, 1);
+                    if opts.proj_iters > 0 {
+                        cpass.set_pipeline(&self.proj[0]);
+                        cpass.dispatch_workgroups(cells, 1, 1);
+                        for _ in 0..opts.proj_iters {
+                            cpass.set_pipeline(&self.proj[1]);
+                            cpass.dispatch_workgroups(cells, 1, 1);
+                            cpass.set_pipeline(&self.proj[2]);
+                            cpass.dispatch_workgroups(cells, 1, 1);
+                        }
+                        cpass.set_pipeline(&self.proj[3]);
+                        cpass.dispatch_workgroups(cells, 1, 1);
+                    }
                     cpass.set_pipeline(&self.g2p);
                     cpass.dispatch_workgroups(parts, 1, 1);
                 }
