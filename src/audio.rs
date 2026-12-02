@@ -296,3 +296,35 @@ impl Synth {
         ((l * g).tanh(), (r * g).tanh())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 소리를 직접 들을 수 없으니, 세게 흔들 때와 조용할 때의 출력이 유한하고 범위 안이며 소리가 나는지 본다.
+    #[test]
+    fn synth_output_is_sane() {
+        let shared = Arc::new(Shared::default());
+        let mut s = Synth::new(48_000.0, shared.clone());
+        let mut run = |slosh: f32, splash: f32, fizz: f32, bubbles: u32| {
+            shared.set_levels(slosh, splash, fizz);
+            shared.add_bubbles(bubbles);
+            let (mut peak, mut rms) = (0.0f32, 0.0f64);
+            for _ in 0..48 {
+                s.begin_block(1000);
+                for _ in 0..1000 {
+                    let (l, r) = s.next();
+                    assert!(l.is_finite() && r.is_finite());
+                    peak = peak.max(l.abs()).max(r.abs());
+                    rms += (l * l) as f64;
+                }
+            }
+            (peak, (rms / 48_000.0).sqrt())
+        };
+        let (quiet_peak, quiet_rms) = run(0.0, 0.0, 0.0, 0);
+        let (loud_peak, loud_rms) = run(1.0, 1.0, 1.0, 40);
+        println!("quiet peak {quiet_peak:.4} rms {quiet_rms:.4} | loud peak {loud_peak:.3} rms {loud_rms:.3}");
+        assert!(quiet_peak < 0.01, "가만히 있을 때는 거의 무음이어야 한다");
+        assert!(loud_peak <= 1.0 && loud_rms > 0.02, "세게 흔들면 소리가 나야 한다");
+    }
+}
